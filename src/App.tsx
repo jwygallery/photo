@@ -6,7 +6,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { PhotoBook, PhotoItem } from './types/photobook.ts';
 import { CURATED_PHOTOBOOKS, MASTER_INTRO_PHOTO } from './data/curatedPhotobooks.ts';
-import { clearAdminSession, isAdminAuthenticated } from './services/adminAuth.ts';
+import { logoutAdminSession, isAdminAuthenticated } from './services/adminAuth.ts';
 
 import IntroScreen from './components/IntroScreen.tsx';
 import TopNav from './components/TopNav.tsx';
@@ -424,9 +424,9 @@ export default function App() {
     navigateTo('admin');
   };
 
-  // Logout
+  // Logout (revokes server session token and clears in-memory auth)
   const handleLogout = () => {
-    clearAdminSession();
+    void logoutAdminSession();
     setIsAdmin(false);
     if (viewMode === 'admin') {
       navigateTo('list');

@@ -12,7 +12,7 @@ import {
   fetchDriveImageAsDataUrl,
   isFolderWithinRestrictedTree,
 } from '../services/googleDrive.ts';
-import { isAdminAuthenticated } from '../services/adminAuth.ts';
+import { isAdminAuthenticated, isTotpPersistedInServerEnv } from '../services/adminAuth.ts';
 import {
   testGitHubConnection,
   commitFileToGitHub,
@@ -1020,7 +1020,7 @@ export default function AdminConsole({
           <div className="text-[11px] font-sans text-red-400 uppercase tracking-[0.2em]">SECURITY ENFORCEMENT</div>
           <h2 className="text-xl font-light text-white tracking-tight uppercase">ACCESS RESTRICTED</h2>
           <p className="text-xs text-neutral-400 font-light leading-relaxed">
-            The curator console requires a verified administrator session. Please log in with your administrator password.
+            The curator console requires a verified administrator password and Google OTP session.
           </p>
         </div>
       </div>
@@ -1048,6 +1048,13 @@ export default function AdminConsole({
             ← Return to Gallery
           </button>
         </div>
+
+        {!isTotpPersistedInServerEnv() && (
+          <div className="p-4 border border-amber-800/60 bg-amber-950/20 text-amber-200 font-mono text-xs leading-relaxed">
+            Google OTP is active for this server session. To keep the same Authenticator key across server restarts or deployments, save the generated Base32 key into the{' '}
+            <span className="text-white">ADMIN_TOTP_SECRET</span> server secret.
+          </div>
+        )}
 
         {/* Tab Navigation */}
         <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3 font-light text-xs tracking-tight uppercase">
