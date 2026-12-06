@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { PhotoBook, PhotoItem, GoogleDriveFile } from '../types/photobook.ts';
 import {
   RESTRICTED_ROOT_FOLDER_NAME,
@@ -28,17 +28,48 @@ import {
   formatArchivalCatalogDate,
   formatArchivalFileSize,
   convertImageToSquareMatteDataUrl,
+  QuarterTurnRotation,
+  normalizeRotationDegrees,
+  rotateSquareImageDataUrl,
 } from '../utils/imageMatte.ts';
 import { InformationConfig } from './InformationView.tsx';
 import SpaceArchiveMatteImage from './SpaceArchiveMatteImage.tsx';
 import ConfirmationDialog from './ConfirmationDialog.tsx';
 
+interface StagedLocalPhoto {
+  id: string;
+  file: File;
+  previewUrl: string;
+  rotation: QuarterTurnRotation;
+}
+
+interface StagedUploadState {
+  target: 'new-monograph' | 'selected-book';
+  items: StagedLocalPhoto[];
+}
+
+function getRotationTailwindClass(rotation: QuarterTurnRotation): string {
+  if (rotation === 90) return 'rotate-90';
+  if (rotation === 180) return 'rotate-180';
+  if (rotation === 270) return '-rotate-90';
+  return 'rotate-0';
+}
+
+function flipAspectRatioLabel(label?: string): string {
+  if (!label) return '1:1';
+  const match = label.trim().match(/^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/);
+  if (!match) return label;
+  return `${match[2]}:${match[1]}`;
+}
+
 function ServiceAccountDriveThumb({
   fileId,
   name,
+  rotation = 0,
 }: {
   fileId: string;
   name: string;
+  rotation?: QuarterTurnRotation;
 }) {
   const [blobUrl, setBlobUrl] = useState<string>('');
   const [failed, setFailed] = useState(false);
@@ -92,6 +123,7 @@ function ServiceAccountDriveThumb({
       title={name}
       showArchivalStamp={false}
       mattePaddingClass="p-1.5"
+      imageRotation={rotation}
       className="aspect-square"
     />
   );
@@ -136,6 +168,10 @@ export default function AdminConsole({
   const [driveError, setDriveError] = useState<string | null>(null);
   const [isImportingFolder, setIsImportingFolder] = useState(false);
   const [selectedDrivePhotoIds, setSelectedDrivePhotoIds] = useState<Set<string>>(new Set());
+  const [drivePhotoRotations, setDrivePhotoRotations] = useState<Record<string, QuarterTurnRotation>>({});
+  const [stagedUploadModal, setStagedUploadModal] = useState<StagedUploadState | null>(null);
+  const stagedItemsRef = useRef<StagedLocalPhoto[]>([]);
+  const [rotatingPhotoId, setRotatingPhotoId] = useState<string | null>(null);
   const [targetBookForAppend, setTargetBookForAppend] = useState<string>(() => books[0]?.id || '');
   const [showGitHubAdvanced, setShowGitHubAdvanced] = useState<boolean>(false);
 
@@ -234,6 +270,7 @@ export default function AdminConsole({
   const selectFolderInternal = async (folder: GoogleDriveFolder) => {
     setSelectedFolder(folder);
     setSelectedDrivePhotoIds(new Set());
+    setDrivePhotoRotations({});
     setIsLoadingDrive(true);
     setDriveError(null);
     try {
@@ -354,6 +391,26 @@ export default function AdminConsole({
     }
   };
 
+  // Rotate an individual Google Drive photo preview before import
+  const handleRotateDrivePhoto = (fileId: string, delta: 90 | -90) => {
+    setDrivePhotoRotations((prev) => ({
+      ...prev,
+      [fileId]: normalizeRotationDegrees((prev[fileId] || 0) + delta),
+    }));
+  };
+
+  // Rotate all currently selected Google Drive photos
+  const handleRotateSelectedDrivePhotos = (delta: 90 | -90) => {
+    if (selectedDrivePhotoIds.size === 0) return;
+    setDrivePhotoRotations((prev) => {
+      const next = { ...prev };
+      selectedDrivePhotoIds.forEach((id) => {
+        next[id] = normalizeRotationDegrees((next[id] || 0) + delta);
+      });
+      return next;
+    });
+  };
+
   // Copy Service Account email for easy folder sharing in Google Drive
   const handleCopyServiceAccountEmail = async () => {
     if (!serviceAccountStatus?.serviceAccountEmail) return;
@@ -393,11 +450,12 @@ export default function AdminConsole({
         }
       }
 
-      // Convert image to 1:1 square canvas with symmetric white matting
+      // Convert image to 1:1 square canvas with symmetric white matting (and user-selected rotation)
       let aspectLabel = '1:1';
       if (imageUrl) {
         try {
-          const square = await convertImageToSquareMatteDataUrl(imageUrl, 2000, 0.025);
+          const rotation = drivePhotoRotations[file.id] || 0;
+          const square = await convertImageToSquareMatteDataUrl(imageUrl, 2000, 0.025, rotation);
           imageUrl = square.dataUrl;
           aspectLabel = square.aspectRatioLabel;
         } catch (e) {
@@ -455,6 +513,7 @@ export default function AdminConsole({
       onUpdateBooks(updated);
       setSelectedBookForEdit(newMonograph);
       setSelectedDrivePhotoIds(new Set());
+      setDrivePhotoRotations({});
       setDriveError(null);
       setActiveTab('captions');
     } catch (err: any) {
@@ -483,6 +542,7 @@ export default function AdminConsole({
       onUpdateBooks(updatedBooks);
       setSelectedBookForEdit(updatedBook);
       setSelectedDrivePhotoIds(new Set());
+      setDrivePhotoRotations({});
       setDriveError(null);
       setActiveTab('captions');
     } catch (err: any) {
@@ -560,25 +620,146 @@ export default function AdminConsole({
     onUpdateBooks(books.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
   };
 
-  // Direct upload of local files to create a new monograph
-  const handleUploadLocalFilesToNewMonograph = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
+  // Keep staged items ref synced & revoke preview blob URLs on unmount
+  useEffect(() => {
+    stagedItemsRef.current = stagedUploadModal?.items || [];
+  }, [stagedUploadModal]);
+
+  useEffect(() => {
+    return () => {
+      stagedItemsRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    };
+  }, []);
+
+  // Rotate an already-imported plate inside the selected monograph
+  const handleRotatePlateInBook = async (photo: PhotoItem, delta: 90 | -90) => {
+    if (!selectedBookForEdit || !photo.imageUrl || rotatingPhotoId) return;
+    setRotatingPhotoId(photo.id);
+    try {
+      const rotatedDataUrl = await rotateSquareImageDataUrl(photo.imageUrl, delta);
+      const updatedAspectLabel = flipAspectRatioLabel(photo.aspectRatioLabel);
+
+      const updatedPhotos = selectedBookForEdit.photos.map((p) =>
+        p.id === photo.id
+          ? { ...p, imageUrl: rotatedDataUrl, aspectRatioLabel: updatedAspectLabel }
+          : p
+      );
+
+      const updatedCover =
+        selectedBookForEdit.coverImage.id === photo.id
+          ? {
+              ...selectedBookForEdit.coverImage,
+              imageUrl: rotatedDataUrl,
+              aspectRatioLabel: updatedAspectLabel,
+            }
+          : selectedBookForEdit.coverImage;
+
+      const updatedBook: PhotoBook = {
+        ...selectedBookForEdit,
+        photos: updatedPhotos,
+        coverImage: updatedCover,
+      };
+
+      setSelectedBookForEdit(updatedBook);
+      onUpdateBooks(books.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+    } catch (err) {
+      console.error('Failed to rotate plate:', err);
+    } finally {
+      setRotatingPhotoId(null);
+    }
+  };
+
+  // Stage local device files for rotation preview before creating or appending
+  const stageLocalFiles = (
+    files: FileList | null,
+    target: 'new-monograph' | 'selected-book'
+  ) => {
     if (!files || files.length === 0) return;
+    const items: StagedLocalPhoto[] = Array.from(files).map((file, idx) => ({
+      id: `staged-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      rotation: 0,
+    }));
+    setStagedUploadModal({ target, items });
+  };
+
+  const handleStageLocalFilesForNewMonograph = (e: React.ChangeEvent<HTMLInputElement>) => {
+    stageLocalFiles(e.target.files, 'new-monograph');
+    e.target.value = '';
+  };
+
+  const handleStageLocalFilesForSelectedBook = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!selectedBookForEdit) return;
+    stageLocalFiles(e.target.files, 'selected-book');
+    e.target.value = '';
+  };
+
+  const closeStagedUploadModal = () => {
+    if (stagedUploadModal) {
+      stagedUploadModal.items.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    }
+    setStagedUploadModal(null);
+  };
+
+  const handleRotateStagedItem = (itemId: string, delta: 90 | -90) => {
+    setStagedUploadModal((prev) => {
+      if (!prev) return null;
+      return {
+        ...prev,
+        items: prev.items.map((item) =>
+          item.id === itemId
+            ? { ...item, rotation: normalizeRotationDegrees(item.rotation + delta) }
+            : item
+        ),
+      };
+    });
+  };
+
+  const handleRotateAllStagedItems = (delta: 90 | -90) => {
+    setStagedUploadModal((prev) => {
+      if (!prev) return null;
+      return {
+        ...prev,
+        items: prev.items.map((item) => ({
+          ...item,
+          rotation: normalizeRotationDegrees(item.rotation + delta),
+        })),
+      };
+    });
+  };
+
+  const handleRemoveStagedItem = (itemId: string) => {
+    setStagedUploadModal((prev) => {
+      if (!prev) return null;
+      const targetItem = prev.items.find((i) => i.id === itemId);
+      if (targetItem) URL.revokeObjectURL(targetItem.previewUrl);
+      const remaining = prev.items.filter((i) => i.id !== itemId);
+      if (remaining.length === 0) return null;
+      return { ...prev, items: remaining };
+    });
+  };
+
+  const handleConfirmStagedUpload = async () => {
+    if (!stagedUploadModal || stagedUploadModal.items.length === 0) return;
+    const { target, items } = stagedUploadModal;
     setIsImportingFolder(true);
     setDriveError(null);
 
     try {
       const photos: PhotoItem[] = [];
-      const fileList = Array.from(files);
-
-      for (let i = 0; i < fileList.length; i++) {
-        const file = fileList[i];
-        const rawDataUrl = await readFileAsDataUrl(file);
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const rawDataUrl = await readFileAsDataUrl(item.file);
         let finalDataUrl = rawDataUrl;
         let aspectLabel = '1:1';
         try {
-          // Convert both vertical and horizontal photos to strict 1:1 square canvas with symmetric museum white matting
-          const square = await convertImageToSquareMatteDataUrl(rawDataUrl, 2000, 0.025);
+          const square = await convertImageToSquareMatteDataUrl(
+            rawDataUrl,
+            2000,
+            0.025,
+            item.rotation
+          );
           finalDataUrl = square.dataUrl;
           aspectLabel = square.aspectRatioLabel;
         } catch (convErr) {
@@ -587,95 +768,56 @@ export default function AdminConsole({
 
         photos.push({
           id: `local-p-${Date.now()}-${i}`,
-          title: file.name.replace(/\.[^/.]+$/, '').toUpperCase(),
-          subtitle: 'Archival Plate',
+          title: item.file.name.replace(/\.[^/.]+$/, '').toUpperCase(),
+          subtitle:
+            target === 'selected-book' && selectedBookForEdit
+              ? `${selectedBookForEdit.title} Plate`
+              : 'Archival Plate',
           imageUrl: finalDataUrl,
           aspectRatioLabel: aspectLabel,
           year: new Date().getFullYear().toString(),
           location: 'SEOUL, KOREA',
           filmStockOrCamera: 'High-Res Digital Raw',
-          notes: `Uploaded file [${file.name}].`,
-          fileSize: formatArchivalFileSize(file.size),
+          notes: `Uploaded file [${item.file.name}].`,
+          fileSize: formatArchivalFileSize(item.file.size),
           isDriveAsset: false,
         });
       }
 
       if (photos.length > 0) {
-        const monographTitle = `COLLECTION ${String(books.length + 1).padStart(2, '0')}`;
-        const newMonograph: PhotoBook = {
-          id: generateUniqueMonographSlug(monographTitle, books),
-          title: monographTitle,
-          subtitle: new Date().getFullYear().toString(),
-          edition: `EDITION ${String(books.length + 1).padStart(2, '0')}`,
-          year: new Date().getFullYear().toString(),
-          curatorNote: `Curated from ${photos.length} uploaded plates on ${formatArchivalCatalogDate(new Date())}.`,
-          coverImage: photos[0],
-          photos,
-        };
+        if (target === 'new-monograph') {
+          const monographTitle = `COLLECTION ${String(books.length + 1).padStart(2, '0')}`;
+          const newMonograph: PhotoBook = {
+            id: generateUniqueMonographSlug(monographTitle, books),
+            title: monographTitle,
+            subtitle: new Date().getFullYear().toString(),
+            edition: `EDITION ${String(books.length + 1).padStart(2, '0')}`,
+            year: new Date().getFullYear().toString(),
+            curatorNote: `Curated from ${photos.length} uploaded plates on ${formatArchivalCatalogDate(new Date())}.`,
+            coverImage: photos[0],
+            photos,
+          };
 
-        const updated = [newMonograph, ...books];
-        onUpdateBooks(updated);
-        setSelectedBookForEdit(newMonograph);
-        setActiveTab('captions');
+          const updated = [newMonograph, ...books];
+          onUpdateBooks(updated);
+          setSelectedBookForEdit(newMonograph);
+          setActiveTab('captions');
+        } else if (target === 'selected-book' && selectedBookForEdit) {
+          const updatedBook: PhotoBook = {
+            ...selectedBookForEdit,
+            photos: [...selectedBookForEdit.photos, ...photos],
+          };
+          const updatedBooks = books.map((b) => (b.id === updatedBook.id ? updatedBook : b));
+          onUpdateBooks(updatedBooks);
+          setSelectedBookForEdit(updatedBook);
+        }
       }
+
+      closeStagedUploadModal();
     } catch (err: any) {
       setDriveError(err?.message || 'Failed to upload photo files.');
     } finally {
       setIsImportingFolder(false);
-      e.target.value = '';
-    }
-  };
-
-  // Direct upload of local files to append to currently selected monograph
-  const handleUploadPhotosToSelectedBook = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0 || !selectedBookForEdit) return;
-
-    try {
-      const newPhotos: PhotoItem[] = [];
-      const fileList = Array.from(files);
-
-      for (let i = 0; i < fileList.length; i++) {
-        const file = fileList[i];
-        const rawDataUrl = await readFileAsDataUrl(file);
-        let finalDataUrl = rawDataUrl;
-        let aspectLabel = '1:1';
-        try {
-          // Convert both vertical and horizontal photos to strict 1:1 square canvas with symmetric museum white matting
-          const square = await convertImageToSquareMatteDataUrl(rawDataUrl, 2000, 0.025);
-          finalDataUrl = square.dataUrl;
-          aspectLabel = square.aspectRatioLabel;
-        } catch (convErr) {
-          console.warn('Square canvas conversion error for local plate:', convErr);
-        }
-
-        newPhotos.push({
-          id: `local-p-${Date.now()}-${i}`,
-          title: file.name.replace(/\.[^/.]+$/, '').toUpperCase(),
-          subtitle: `${selectedBookForEdit.title} Plate`,
-          imageUrl: finalDataUrl,
-          aspectRatioLabel: aspectLabel,
-          year: new Date().getFullYear().toString(),
-          location: 'SEOUL, KOREA',
-          filmStockOrCamera: 'High-Res Digital Raw',
-          notes: `Uploaded plate [${file.name}].`,
-          fileSize: formatArchivalFileSize(file.size),
-          isDriveAsset: false,
-        });
-      }
-
-      const updatedBook: PhotoBook = {
-        ...selectedBookForEdit,
-        photos: [...selectedBookForEdit.photos, ...newPhotos],
-      };
-
-      const updatedBooks = books.map((b) => (b.id === updatedBook.id ? updatedBook : b));
-      onUpdateBooks(updatedBooks);
-      setSelectedBookForEdit(updatedBook);
-    } catch (err: any) {
-      console.error('Failed to append photos to book:', err);
-    } finally {
-      e.target.value = '';
     }
   };
 
@@ -979,7 +1121,8 @@ export default function AdminConsole({
                   type="file"
                   multiple
                   accept="image/*"
-                  onChange={handleUploadLocalFilesToNewMonograph}
+                  onChange={handleStageLocalFilesForNewMonograph}
+                  disabled={isImportingFolder}
                   className="hidden"
                 />
               </label>
@@ -1239,21 +1382,45 @@ export default function AdminConsole({
                       {/* Photographs inside this folder */}
                       {folderImages.length > 0 ? (
                         <div className="space-y-3">
-                          <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
                             <span className="font-mono text-[10px] text-neutral-400 uppercase tracking-widest block">
                               Photographs in Folder ({folderImages.length} Plates)
                             </span>
-                            <button
-                              onClick={handleSelectAllDrivePhotos}
-                              className="px-2.5 py-1 bg-neutral-900 border border-neutral-700 hover:border-white text-white font-mono text-[10px] uppercase cursor-pointer"
-                            >
-                              {selectedDrivePhotoIds.size === folderImages.length ? 'Deselect All' : 'Select All'}
-                            </button>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {selectedDrivePhotoIds.size > 0 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRotateSelectedDrivePhotos(-90)}
+                                    title="Rotate selected photos 90° counter-clockwise"
+                                    className="px-2 py-1 bg-neutral-900 border border-neutral-700 hover:border-white text-white font-mono text-[10px] uppercase cursor-pointer"
+                                  >
+                                    ↺ Selected -90°
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRotateSelectedDrivePhotos(90)}
+                                    title="Rotate selected photos 90° clockwise"
+                                    className="px-2 py-1 bg-neutral-900 border border-neutral-700 hover:border-white text-white font-mono text-[10px] uppercase cursor-pointer"
+                                  >
+                                    ↻ Selected +90°
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleSelectAllDrivePhotos}
+                                className="px-2.5 py-1 bg-neutral-900 border border-neutral-700 hover:border-white text-white font-mono text-[10px] uppercase cursor-pointer"
+                              >
+                                {selectedDrivePhotoIds.size === folderImages.length ? 'Deselect All' : 'Select All'}
+                              </button>
+                            </div>
                           </div>
 
                           <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 max-h-[420px] overflow-y-auto pr-1">
                             {folderImages.map((img) => {
                               const isSelected = selectedDrivePhotoIds.has(img.id);
+                              const rotation = drivePhotoRotations[img.id] || 0;
                               return (
                                 <div
                                   key={img.id}
@@ -1264,6 +1431,12 @@ export default function AdminConsole({
                                       : 'border-white/10 hover:border-white/40'
                                   }`}
                                 >
+                                  {rotation !== 0 && (
+                                    <div className="absolute top-3 left-3 z-10 bg-black/85 border border-white/40 text-white px-1.5 py-0.5 font-mono text-[10px]">
+                                      {rotation}°
+                                    </div>
+                                  )}
+
                                   <div className="absolute top-3 right-3 z-10">
                                     <div
                                       className={`w-5 h-5 flex items-center justify-center font-mono text-xs border ${
@@ -1276,10 +1449,41 @@ export default function AdminConsole({
                                     </div>
                                   </div>
 
-                                  <ServiceAccountDriveThumb fileId={img.id} name={img.name} />
-                                  <span className="block truncate text-[10px] font-mono text-neutral-400">
-                                    {img.name}
-                                  </span>
+                                  <ServiceAccountDriveThumb
+                                    fileId={img.id}
+                                    name={img.name}
+                                    rotation={rotation}
+                                  />
+
+                                  <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                                    <span className="block truncate text-[10px] font-mono text-neutral-400">
+                                      {img.name}
+                                    </span>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleRotateDrivePhoto(img.id, -90);
+                                        }}
+                                        title="Rotate 90° Left"
+                                        className="px-1.5 py-0.5 bg-neutral-900 border border-white/20 hover:border-white text-neutral-200 hover:text-white font-mono text-[10px] cursor-pointer"
+                                      >
+                                        ↺
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleRotateDrivePhoto(img.id, 90);
+                                        }}
+                                        title="Rotate 90° Right"
+                                        className="px-1.5 py-0.5 bg-neutral-900 border border-white/20 hover:border-white text-neutral-200 hover:text-white font-mono text-[10px] cursor-pointer"
+                                      >
+                                        ↻
+                                      </button>
+                                    </div>
+                                  </div>
                                 </div>
                               );
                             })}
@@ -1537,7 +1741,8 @@ export default function AdminConsole({
                           type="file"
                           multiple
                           accept="image/*"
-                          onChange={handleUploadPhotosToSelectedBook}
+                          onChange={handleStageLocalFilesForSelectedBook}
+                          disabled={isImportingFolder}
                           className="hidden"
                         />
                       </label>
@@ -1550,6 +1755,7 @@ export default function AdminConsole({
                   <div className="space-y-4">
                     {selectedBookForEdit.photos.map((photo, pIdx) => {
                       const isCover = selectedBookForEdit.coverImage.id === photo.id;
+                      const isRotatingThis = rotatingPhotoId === photo.id;
                       return (
                         <div
                           key={photo.id}
@@ -1570,12 +1776,30 @@ export default function AdminConsole({
 
                           <div className="md:col-span-9 space-y-3">
                             {/* Reorder and Action Toolbar */}
-                            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
                               <span className="text-neutral-400 text-[11px] font-medium">
                                 PLATE #{String(pIdx + 1).padStart(2, '0')}
                               </span>
 
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isRotatingThis}
+                                  onClick={() => handleRotatePlateInBook(photo, -90)}
+                                  title="Rotate Plate 90° Left"
+                                  className="px-2 py-0.5 bg-neutral-900 border border-neutral-700 hover:border-white disabled:opacity-30 text-white cursor-pointer text-[10px]"
+                                >
+                                  ↺ -90°
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRotatingThis}
+                                  onClick={() => handleRotatePlateInBook(photo, 90)}
+                                  title="Rotate Plate 90° Right"
+                                  className="px-2 py-0.5 bg-neutral-900 border border-neutral-700 hover:border-white disabled:opacity-30 text-white cursor-pointer text-[10px]"
+                                >
+                                  ↻ +90°
+                                </button>
                                 <button
                                   type="button"
                                   disabled={pIdx === 0}
@@ -1871,6 +2095,150 @@ export default function AdminConsole({
           </section>
         )}
       </div>
+
+      {/* Pre-upload rotation & staging modal for local device files */}
+      {stagedUploadModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
+          data-testid="staged-upload-rotation-modal"
+        >
+          <div className="w-full max-w-4xl bg-[#0A0A0A] border border-white/25 shadow-2xl flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-white/10">
+              <div>
+                <span className="font-mono text-[10px] text-neutral-400 uppercase tracking-widest block">
+                  PRE-UPLOAD ORIENTATION CHECK
+                </span>
+                <h3 className="text-base sm:text-lg font-light text-white mt-0.5">
+                  {stagedUploadModal.target === 'new-monograph'
+                    ? `Upload ${stagedUploadModal.items.length} Photographs as New Monograph`
+                    : `Add ${stagedUploadModal.items.length} Photographs to "${selectedBookForEdit?.title}"`}
+                </h3>
+              </div>
+
+              <button
+                type="button"
+                onClick={closeStagedUploadModal}
+                disabled={isImportingFolder}
+                aria-label="Close upload staging modal"
+                className="w-8 h-8 flex items-center justify-center border border-white/20 hover:border-white text-neutral-400 hover:text-white font-mono text-sm cursor-pointer disabled:opacity-40"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-b border-white/10 bg-neutral-950 font-mono text-xs">
+              <span className="text-neutral-400 text-[11px]">
+                Rotate individual photographs before 1:1 museum matting is generated.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleRotateAllStagedItems(-90)}
+                  disabled={isImportingFolder}
+                  className="px-2.5 py-1 bg-neutral-900 border border-neutral-700 hover:border-white text-white text-[10px] uppercase cursor-pointer disabled:opacity-40"
+                >
+                  ↺ Rotate All -90°
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRotateAllStagedItems(90)}
+                  disabled={isImportingFolder}
+                  className="px-2.5 py-1 bg-neutral-900 border border-neutral-700 hover:border-white text-white text-[10px] uppercase cursor-pointer disabled:opacity-40"
+                >
+                  ↻ Rotate All +90°
+                </button>
+              </div>
+            </div>
+
+            <div className="p-6 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+              {stagedUploadModal.items.map((item) => (
+                <div
+                  key={item.id}
+                  className="border border-white/15 bg-black p-2.5 space-y-2 flex flex-col justify-between relative"
+                >
+                  <div className="aspect-square bg-white p-2 flex items-center justify-center relative overflow-hidden">
+                    {item.rotation !== 0 && (
+                      <div className="absolute top-1.5 left-1.5 z-10 bg-black/85 text-white px-1.5 py-0.5 font-mono text-[10px]">
+                        {item.rotation}°
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveStagedItem(item.id)}
+                      disabled={isImportingFolder}
+                      title="Remove from upload queue"
+                      className="absolute top-1.5 right-1.5 z-10 w-5 h-5 flex items-center justify-center bg-black/80 hover:bg-red-900 text-white font-mono text-[10px] cursor-pointer disabled:opacity-40"
+                    >
+                      ✕
+                    </button>
+                    <img
+                      src={item.previewUrl}
+                      alt={item.file.name}
+                      className={`max-w-full max-h-full object-contain transition-transform duration-200 ${getRotationTailwindClass(
+                        item.rotation
+                      )}`}
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <span className="block truncate font-mono text-[10px] text-neutral-300">
+                      {item.file.name}
+                    </span>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono text-[9px] text-neutral-500">
+                        {formatArchivalFileSize(item.file.size)}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleRotateStagedItem(item.id, -90)}
+                          disabled={isImportingFolder}
+                          title="Rotate 90° Left"
+                          className="px-2 py-0.5 bg-neutral-900 border border-white/20 hover:border-white text-white font-mono text-[10px] cursor-pointer disabled:opacity-40"
+                        >
+                          ↺ -90°
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRotateStagedItem(item.id, 90)}
+                          disabled={isImportingFolder}
+                          title="Rotate 90° Right"
+                          className="px-2 py-0.5 bg-neutral-900 border border-white/20 hover:border-white text-white font-mono text-[10px] cursor-pointer disabled:opacity-40"
+                        >
+                          ↻ +90°
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-white/10 bg-neutral-950 font-mono text-xs">
+              <button
+                type="button"
+                onClick={closeStagedUploadModal}
+                disabled={isImportingFolder}
+                className="px-4 py-2 bg-neutral-900 border border-neutral-700 hover:border-white text-neutral-300 hover:text-white uppercase cursor-pointer disabled:opacity-40"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmStagedUpload}
+                disabled={isImportingFolder || stagedUploadModal.items.length === 0}
+                className="px-5 py-2 bg-white text-black hover:bg-neutral-200 border border-white uppercase tracking-wider font-medium cursor-pointer disabled:opacity-50"
+              >
+                {isImportingFolder
+                  ? 'Processing & Matting...'
+                  : stagedUploadModal.target === 'new-monograph'
+                  ? `Upload & Create Monograph (${stagedUploadModal.items.length}) →`
+                  : `Upload to Monograph (${stagedUploadModal.items.length}) →`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Confirmation modal for critical actions */}
       <ConfirmationDialog

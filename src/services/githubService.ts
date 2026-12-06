@@ -40,7 +40,83 @@ export async function testGitHubConnection(
 }
 
 /**
+ * Fetches the guaranteed-fresh blob SHA for a file in a GitHub repository.
+ * - Uses cache: 'no-store' + timestamp nonce to prevent stale browser-cached SHAs (409 Conflict).
+ * - Falls back to listing the parent directory when the file exceeds GitHub's 1MB Contents GET limit (403 too_large).
+ */
+async function fetchLatestFileSha(
+  token: string,
+  owner: string,
+  repo: string,
+  filePath: string,
+  branch: string
+): Promise<string | undefined> {
+  const nonce = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const encodedPath = filePath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+
+  const checkRes = await fetch(
+    `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(
+      branch
+    )}&_t=${nonce}`,
+    {
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+      },
+    }
+  );
+
+  if (checkRes.ok) {
+    const existingData = await checkRes.json();
+    if (existingData && typeof existingData.sha === 'string') {
+      return existingData.sha;
+    }
+  } else if (checkRes.status === 404) {
+    return undefined;
+  }
+
+  // Fallback for files > 1MB (GitHub Contents API returns 403 too_large on direct file GET,
+  // but listing the parent directory always returns the fresh blob SHA)
+  const parts = filePath.split('/');
+  const fileName = parts.pop();
+  const parentDir = parts.join('/');
+  const dirUrl = parentDir
+    ? `https://api.github.com/repos/${owner}/${repo}/contents/${parentDir
+        .split('/')
+        .map((s) => encodeURIComponent(s))
+        .join('/')}?ref=${encodeURIComponent(branch)}&_t=${nonce}`
+    : `https://api.github.com/repos/${owner}/${repo}/contents?ref=${encodeURIComponent(
+        branch
+      )}&_t=${nonce}`;
+
+  const dirRes = await fetch(dirUrl, {
+    cache: 'no-store',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+    },
+  });
+
+  if (dirRes.ok) {
+    const entries = await dirRes.json();
+    if (Array.isArray(entries)) {
+      const match = entries.find((entry: any) => entry?.name === fileName);
+      if (match && typeof match.sha === 'string') {
+        return match.sha;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
  * Commits or updates a text or JSON file in the target GitHub repository.
+ * Automatically avoids stale SHA caching and retries once if a 409 Conflict occurs.
  */
 export async function commitFileToGitHub(
   token: string,
@@ -52,30 +128,13 @@ export async function commitFileToGitHub(
   branch: string = 'main'
 ): Promise<GitHubCommitResult> {
   try {
-    // 1. Check if file exists to fetch sha
-    let existingSha: string | undefined;
-    const checkRes = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=${branch}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/vnd.github+json',
-        },
-      }
-    );
-
-    if (checkRes.ok) {
-      const existingData = await checkRes.json();
-      existingSha = existingData.sha;
-    }
-
     // Convert utf-8 string to base64
     const base64Content = btoa(unescape(encodeURIComponent(contentStr)));
 
-    const putRes = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/contents/${path}`,
-      {
+    const attemptPut = async (sha?: string) => {
+      return fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${path}`, {
         method: 'PUT',
+        cache: 'no-store',
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/vnd.github+json',
@@ -85,10 +144,19 @@ export async function commitFileToGitHub(
           message,
           content: base64Content,
           branch,
-          sha: existingSha,
+          ...(sha ? { sha } : {}),
         }),
-      }
-    );
+      });
+    };
+
+    let existingSha = await fetchLatestFileSha(token, owner, repo, path, branch);
+    let putRes = await attemptPut(existingSha);
+
+    // If a concurrent update or stale SHA caused 409 Conflict, refresh SHA once and retry
+    if (putRes.status === 409) {
+      existingSha = await fetchLatestFileSha(token, owner, repo, path, branch);
+      putRes = await attemptPut(existingSha);
+    }
 
     if (!putRes.ok) {
       const errText = await putRes.text();

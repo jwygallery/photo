@@ -6,6 +6,7 @@ import {
   formatArchivalFileSize,
   isValidArchiveImageMime,
   formatMonographIndex,
+  normalizeRotationDegrees,
 } from './imageMatte.ts';
 
 test('calculateMatteBounds: centers 4:3 landscape inside 1:1 square canvas with symmetric margins', () => {
@@ -57,6 +58,32 @@ test('calculateMatteBounds: handles 1:1 square image correctly', () => {
   assert.equal(result.imageDisplayHeight, 700);
   assert.equal(result.matteMarginX, 150);
   assert.equal(result.matteMarginY, 150);
+});
+
+test('normalizeRotationDegrees: normalizes positive, negative, and wrap-around quarter turns', () => {
+  assert.equal(normalizeRotationDegrees(0), 0);
+  assert.equal(normalizeRotationDegrees(90), 90);
+  assert.equal(normalizeRotationDegrees(180), 180);
+  assert.equal(normalizeRotationDegrees(270), 270);
+  assert.equal(normalizeRotationDegrees(360), 0);
+  assert.equal(normalizeRotationDegrees(450), 90);
+  assert.equal(normalizeRotationDegrees(-90), 270);
+  assert.equal(normalizeRotationDegrees(-180), 180);
+  assert.equal(normalizeRotationDegrees(-270), 90);
+});
+
+test('calculateMatteBounds: rotated 90deg landscape behaves identically to portrait matting', () => {
+  const naturalW = 3000;
+  const naturalH = 2000;
+  const rot = normalizeRotationDegrees(90);
+  const isQuarterTurn = rot === 90 || rot === 270;
+  const orientedW = isQuarterTurn ? naturalH : naturalW;
+  const orientedH = isQuarterTurn ? naturalW : naturalH;
+
+  const rotatedBounds = calculateMatteBounds(orientedW, orientedH, 2000, 0.025);
+  assert.equal(rotatedBounds.imageDisplayHeight, 1900);
+  assert.equal(rotatedBounds.imageDisplayWidth, 1267);
+  assert.equal(rotatedBounds.matteMarginY, 50);
 });
 
 test('formatArchivalCatalogDate: formats valid dates predictably', () => {

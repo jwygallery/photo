@@ -10,6 +10,7 @@ interface SpaceArchiveMatteImageProps {
   priority?: boolean;
   mattePaddingClass?: string;
   showArchivalStamp?: boolean;
+  imageRotation?: 0 | 90 | 180 | 270;
   onClick?: () => void;
 }
 
@@ -31,6 +32,7 @@ export default function SpaceArchiveMatteImage({
   priority = false,
   mattePaddingClass = 'p-0',
   showArchivalStamp = true,
+  imageRotation = 0,
   onClick,
 }: SpaceArchiveMatteImageProps) {
   const [hasError, setHasError] = useState(false);
@@ -93,9 +95,15 @@ export default function SpaceArchiveMatteImage({
               decoding="async"
               onLoad={() => setIsLoaded(true)}
               onError={handleImageError}
-              className={`max-w-full max-h-full object-contain rounded-none shadow-xs transition-opacity duration-300 ease-in-out ${
-                isLoaded || priority ? 'opacity-100' : 'opacity-0'
-              }`}
+              className={`max-w-full max-h-full object-contain rounded-none shadow-xs transition-all duration-300 ease-in-out ${
+                imageRotation === 90
+                  ? 'rotate-90'
+                  : imageRotation === 180
+                  ? 'rotate-180'
+                  : imageRotation === 270
+                  ? '-rotate-90'
+                  : ''
+              } ${isLoaded || priority ? 'opacity-100' : 'opacity-0'}`}
             />
           ) : (
             /* Resilient Minimalist Fallback */

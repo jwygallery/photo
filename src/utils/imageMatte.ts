@@ -129,17 +129,34 @@ export interface SquareMatteConversionResult {
   height: number;
 }
 
+export type QuarterTurnRotation = 0 | 90 | 180 | 270;
+
+/**
+ * Normalizes any rotation angle (in degrees) to 0, 90, 180, or 270.
+ */
+export function normalizeRotationDegrees(degrees: number = 0): QuarterTurnRotation {
+  const snapped = Math.round(degrees / 90) * 90;
+  const normalized = ((snapped % 360) + 360) % 360;
+  if (normalized === 90 || normalized === 180 || normalized === 270) {
+    return normalized;
+  }
+  return 0;
+}
+
 /**
  * Converts any image (vertical, horizontal, or square) into an exact 1:1 square canvas
- * with museum-grade white matting (passe-partout).
+ * with museum-grade white matting (passe-partout), applying optional 90-degree rotation.
  * Guarantees that vertical (portrait) photos receive the EXACT same margin proportion on their
  * longest side as horizontal photos, centered with pristine white borders.
  */
 export async function convertImageToSquareMatteDataUrl(
   imgSource: string,
   targetCanvasSize: number = 2000,
-  paddingRatio: number = 0.025
+  paddingRatio: number = 0.025,
+  rotationDegrees: number = 0
 ): Promise<SquareMatteConversionResult> {
+  const normalizedRotation = normalizeRotationDegrees(rotationDegrees);
+
   return new Promise((resolve) => {
     if (typeof window === 'undefined') {
       resolve({
@@ -153,7 +170,7 @@ export async function convertImageToSquareMatteDataUrl(
     }
 
     const img = new Image();
-    if (!imgSource.startsWith('data:')) {
+    if (!imgSource.startsWith('data:') && !imgSource.startsWith('blob:')) {
       img.crossOrigin = 'anonymous';
     }
 
@@ -161,8 +178,11 @@ export async function convertImageToSquareMatteDataUrl(
       try {
         const nw = img.naturalWidth || img.width || 1200;
         const nh = img.naturalHeight || img.height || 1200;
-        const maxDim = Math.max(nw, nh);
-        // Bounded between 1000 and targetCanvasSize (default 2000) to ensure zero memory exhaustion on mobile while retaining pristine 2K clarity
+        const isQuarterTurn = normalizedRotation === 90 || normalizedRotation === 270;
+        const orientedW = isQuarterTurn ? nh : nw;
+        const orientedH = isQuarterTurn ? nw : nh;
+        const maxDim = Math.max(orientedW, orientedH);
+        // Bounded between 1000 and targetCanvasSize (default 2000) to retain 2K clarity without memory exhaustion
         const finalCanvasSize = Math.max(1000, Math.min(targetCanvasSize, maxDim));
 
         const canvas = document.createElement('canvas');
@@ -172,10 +192,10 @@ export async function convertImageToSquareMatteDataUrl(
         if (!ctx) {
           resolve({
             dataUrl: imgSource,
-            aspectRatioLabel: nh > nw ? '3:4' : '4:3',
-            isPortrait: nh > nw,
-            width: nw,
-            height: nh,
+            aspectRatioLabel: orientedH > orientedW ? '3:4' : '4:3',
+            isPortrait: orientedH > orientedW,
+            width: orientedW,
+            height: orientedH,
           });
           return;
         }
@@ -187,17 +207,27 @@ export async function convertImageToSquareMatteDataUrl(
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, finalCanvasSize, finalCanvasSize);
 
-        // 2. Compute exact bounds: vertical photos use identical padding ratio on longest edge (height)
-        const bounds = calculateMatteBounds(nw, nh, finalCanvasSize, paddingRatio);
+        // 2. Compute exact matte bounds using the post-rotation oriented dimensions
+        const bounds = calculateMatteBounds(orientedW, orientedH, finalCanvasSize, paddingRatio);
 
-        // 3. Draw image centered
-        ctx.drawImage(
-          img,
-          bounds.matteMarginX,
-          bounds.matteMarginY,
-          bounds.imageDisplayWidth,
-          bounds.imageDisplayHeight
-        );
+        // 3. Draw image centered with requested rotation
+        if (normalizedRotation === 0) {
+          ctx.drawImage(
+            img,
+            bounds.matteMarginX,
+            bounds.matteMarginY,
+            bounds.imageDisplayWidth,
+            bounds.imageDisplayHeight
+          );
+        } else {
+          const drawW = isQuarterTurn ? bounds.imageDisplayHeight : bounds.imageDisplayWidth;
+          const drawH = isQuarterTurn ? bounds.imageDisplayWidth : bounds.imageDisplayHeight;
+          ctx.save();
+          ctx.translate(finalCanvasSize / 2, finalCanvasSize / 2);
+          ctx.rotate((normalizedRotation * Math.PI) / 180);
+          ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+          ctx.restore();
+        }
 
         // 4. Export as pristine quality JPEG
         const resultDataUrl = canvas.toDataURL('image/jpeg', 0.95);
@@ -206,14 +236,14 @@ export async function convertImageToSquareMatteDataUrl(
         }
 
         const aspectLabel =
-          nw >= nh
-            ? `${Math.round((nw / nh) * 10) / 10}:1`
-            : `1:${Math.round((nh / nw) * 10) / 10}`;
+          orientedW >= orientedH
+            ? `${Math.round((orientedW / orientedH) * 10) / 10}:1`
+            : `1:${Math.round((orientedH / orientedW) * 10) / 10}`;
 
         resolve({
           dataUrl: resultDataUrl,
           aspectRatioLabel: aspectLabel,
-          isPortrait: nh > nw,
+          isPortrait: orientedH > orientedW,
           width: finalCanvasSize,
           height: finalCanvasSize,
         });
@@ -239,6 +269,61 @@ export async function convertImageToSquareMatteDataUrl(
       });
     };
 
+    img.src = imgSource;
+  });
+}
+
+/**
+ * Rotates an already-rendered square plate image by 90° clockwise or counter-clockwise
+ * without adding extra matting layers.
+ */
+export async function rotateSquareImageDataUrl(
+  imgSource: string,
+  deltaDegrees: 90 | -90
+): Promise<string> {
+  const angle = normalizeRotationDegrees(deltaDegrees);
+  if (angle === 0 || typeof window === 'undefined') return imgSource;
+
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (!imgSource.startsWith('data:') && !imgSource.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
+
+    img.onload = () => {
+      try {
+        const nw = img.naturalWidth || img.width;
+        const nh = img.naturalHeight || img.height;
+        const isQuarterTurn = angle === 90 || angle === 270;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = isQuarterTurn ? nh : nw;
+        canvas.height = isQuarterTurn ? nw : nh;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(imgSource);
+          return;
+        }
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.save();
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate((angle * Math.PI) / 180);
+        ctx.drawImage(img, -nw / 2, -nh / 2, nw, nh);
+        ctx.restore();
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.96);
+        resolve(dataUrl);
+      } catch (err) {
+        reject(err);
+      }
+    };
+
+    img.onerror = () => reject(new Error('Failed to load image for rotation.'));
     img.src = imgSource;
   });
 }
