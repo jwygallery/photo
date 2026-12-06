@@ -2,8 +2,8 @@
   "appName": "JWY PHOTO BOOK",
   "organizer": "JWY",
   "location": "SEOUL, KOREA",
-  "updatedAt": "2026-11-14T06:55:18.572Z",
-  "updatedBy": "iamcoolkorean@gmail.com",
+  "updatedAt": "2026-12-06T07:05:37.372Z",
+  "updatedBy": "JWY",
   "mainBannerPhotoId": "master-intro-photo",
   "catalogDescription": "“In photography there is a reality so subtle that it becomes more real than reality.”",
   "informationConfig": {
@@ -13,7 +13,7 @@
       {
         "id": "sec-01",
         "title": "01. Origin",
-        "content": "JWY PHOTOBOOK is a personal photography archive founded in Seoul, Korea."
+        "content": "JWY PHOTOBOOK is a personal photography archive."
       },
       {
         "id": "sec-03",
