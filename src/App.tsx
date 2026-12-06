@@ -253,7 +253,7 @@ export default function App() {
     }
   }, [viewMode, selectedBook?.id]);
 
-  // Auth state (server-verified password session held in memory only)
+  // Auth state (server-verified Google OTP session held in memory only)
   const [isAdmin, setIsAdmin] = useState<boolean>(() => isAdminAuthenticated());
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -410,13 +410,13 @@ export default function App() {
     }
   };
 
-  // Initiate login process: prompt for administrator password
+  // Initiate login process: prompt for Google OTP verification
   const handleStartLogin = () => {
     setAuthError(null);
     setIsPasswordModalOpen(true);
   };
 
-  // Complete admin login after server password verification
+  // Complete admin login after server Google OTP verification
   const handlePasswordLoginSuccess = () => {
     setIsPasswordModalOpen(false);
     setAuthError(null);
@@ -435,7 +435,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-white selection:bg-white selection:text-black flex flex-col">
-      {/* Admin Password Gate Modal */}
+      {/* Admin Google OTP Gate Modal */}
       <AdminPasswordModal
         isOpen={isPasswordModalOpen}
         onClose={() => setIsPasswordModalOpen(false)}
@@ -515,7 +515,7 @@ export default function App() {
               />
             )}
 
-            {/* View D: Admin Console (Protected by server-verified administrator password) */}
+            {/* View D: Admin Console (Protected by server-verified Google OTP) */}
             {viewMode === 'admin' && (
               isAdmin ? (
                 <AdminConsole
@@ -535,13 +535,13 @@ export default function App() {
                     ADMIN AUTHENTICATION REQUIRED
                   </span>
                   <p className="text-neutral-300 font-light">
-                    Enter the administrator password to access the curator console, shared Google Drive photo archive, and GitHub publishing tools.
+                    Verify your 6-digit Google OTP code to access the curator console, shared Google Drive photo archive, and GitHub publishing tools.
                   </p>
                   <button
                     onClick={handleStartLogin}
                     className="w-full py-3 bg-white text-black hover:bg-neutral-200 border border-white font-medium uppercase tracking-wider rounded-none cursor-pointer transition-colors"
                   >
-                    ENTER ADMIN PASSWORD
+                    ENTER GOOGLE OTP
                   </button>
                 </div>
               )

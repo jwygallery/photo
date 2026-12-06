@@ -2,8 +2,8 @@ import { useState, useEffect, FormEvent } from 'react';
 import QRCode from 'qrcode';
 import {
   fetchAdminAuthStatus,
-  loginAdminWithPassword,
-  setupInitialAdminPassword,
+  startGoogleOtpEnrollment,
+  loginAdminWithOtp,
   confirmGoogleOtpEnrollment,
 } from '../services/adminAuth.ts';
 
@@ -25,14 +25,10 @@ export default function AdminPasswordModal({
   onClose,
   onSuccess,
 }: AdminPasswordModalProps) {
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isCheckingStatus, setIsCheckingStatus] = useState(false);
-  const [setupRequired, setSetupRequired] = useState(false);
-  const [totpConfigured, setTotpConfigured] = useState(false);
   const [productionConfigMissing, setProductionConfigMissing] = useState(false);
   const [pendingEnrollment, setPendingEnrollment] = useState<PendingOtpEnrollmentState | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
@@ -41,36 +37,50 @@ export default function AdminPasswordModal({
     if (!isOpen) return;
     let cancelled = false;
     setError(null);
-    setPassword('');
-    setConfirmPassword('');
     setOtpCode('');
     setPendingEnrollment(null);
     setCopiedSecret(false);
     setIsCheckingStatus(true);
 
-    fetchAdminAuthStatus()
-      .then((status) => {
-        if (!cancelled) {
-          setSetupRequired(Boolean(status.setupRequired));
-          setTotpConfigured(Boolean(status.totpConfigured));
-          setProductionConfigMissing(Boolean(status.productionConfigMissing));
+    async function loadAuthState() {
+      try {
+        const status = await fetchAdminAuthStatus();
+        if (cancelled) return;
+
+        setProductionConfigMissing(Boolean(status.productionConfigMissing));
+
+        if (status.setupRequired && !status.totpConfigured) {
+          const enrollment = await startGoogleOtpEnrollment();
+          if (cancelled) return;
+          const qrDataUrl = await QRCode.toDataURL(enrollment.otpauthUri, {
+            width: 220,
+            margin: 2,
+            color: { dark: '#000000', light: '#FFFFFF' },
+          });
+          if (cancelled) return;
+          setPendingEnrollment({
+            otpSetupToken: enrollment.otpSetupToken,
+            otpauthUri: enrollment.otpauthUri,
+            secret: enrollment.secret,
+            qrDataUrl,
+          });
         }
-      })
-      .catch(() => {
+      } catch (err: any) {
         if (!cancelled) {
-          setSetupRequired(false);
-          setTotpConfigured(false);
           setProductionConfigMissing(false);
           setError(
-            'Unable to reach the authentication server. Verify that the backend server is running and API_BASE_URL is configured.'
+            err?.message ||
+              'Unable to reach the authentication server. Verify that the backend server is running and API_BASE_URL is configured.'
           );
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) {
           setIsCheckingStatus(false);
         }
-      });
+      }
+    }
+
+    void loadAuthState();
 
     return () => {
       cancelled = true;
@@ -93,8 +103,6 @@ export default function AdminPasswordModal({
   };
 
   const handleResetAndClose = () => {
-    setPassword('');
-    setConfirmPassword('');
     setOtpCode('');
     setError(null);
     setPendingEnrollment(null);
@@ -115,8 +123,6 @@ export default function AdminPasswordModal({
     try {
       setIsVerifying(true);
       await confirmGoogleOtpEnrollment(pendingEnrollment.otpSetupToken, cleanCode);
-      setPassword('');
-      setConfirmPassword('');
       setOtpCode('');
       setPendingEnrollment(null);
       onSuccess();
@@ -127,68 +133,28 @@ export default function AdminPasswordModal({
     }
   };
 
-  const handleSubmit = async (e: FormEvent) => {
+  const handleOtpLoginSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
 
     if (productionConfigMissing) {
-      setError('Production server requires ADMIN_PASSWORD in environment secrets.');
+      setError('Production server requires ADMIN_TOTP_SECRET in environment secrets.');
       return;
-    }
-
-    const trimmed = password.trim();
-    if (!trimmed) {
-      setError('Please enter your password.');
-      return;
-    }
-
-    if (setupRequired) {
-      if (trimmed.length < 6) {
-        setError('Password must be at least 6 characters long.');
-        return;
-      }
-      if (trimmed !== confirmPassword.trim()) {
-        setError('Passwords do not match.');
-        return;
-      }
     }
 
     const cleanOtp = sanitizeOtpInput(otpCode);
-    if (totpConfigured && cleanOtp.length !== 6) {
-      setError('Google OTP 앱의 6자리 인증 코드를 함께 입력하세요.');
+    if (cleanOtp.length !== 6) {
+      setError('Google OTP 앱의 6자리 인증 코드를 입력하세요.');
       return;
     }
 
     try {
       setIsVerifying(true);
-      const result = setupRequired
-        ? await setupInitialAdminPassword(trimmed, totpConfigured ? cleanOtp : undefined)
-        : await loginAdminWithPassword(trimmed, totpConfigured ? cleanOtp : undefined);
-
-      if (result.status === 'otp_setup_required') {
-        const qrDataUrl = await QRCode.toDataURL(result.otpauthUri, {
-          width: 220,
-          margin: 2,
-          color: { dark: '#000000', light: '#FFFFFF' },
-        });
-        setPassword('');
-        setConfirmPassword('');
-        setOtpCode('');
-        setPendingEnrollment({
-          otpSetupToken: result.otpSetupToken,
-          otpauthUri: result.otpauthUri,
-          secret: result.secret,
-          qrDataUrl,
-        });
-        return;
-      }
-
-      setPassword('');
-      setConfirmPassword('');
+      await loginAdminWithOtp(cleanOtp);
       setOtpCode('');
       onSuccess();
     } catch (err: any) {
-      setError(err?.message || 'Authentication failed. Please check your credentials.');
+      setError(err?.message || 'Invalid Google OTP code. Please try again.');
     } finally {
       setIsVerifying(false);
     }
@@ -201,13 +167,13 @@ export default function AdminPasswordModal({
           <>
             <div className="space-y-1">
               <div className="font-sans text-[11px] text-neutral-400 uppercase tracking-[0.2em]">
-                2-FACTOR SECURITY SETUP
+                INITIAL SECURITY SETUP
               </div>
               <h2 className="text-xl sm:text-2xl font-light tracking-tight text-white font-sans">
                 GOOGLE OTP ENROLLMENT
               </h2>
               <p className="text-neutral-400 text-xs sm:text-sm font-light pt-1 leading-relaxed">
-                스마트폰의 <span className="text-white">Google Authenticator (Google OTP)</span> 앱으로 아래 QR 코드를 스캔한 뒤, 표시되는 6자리 코드를 입력해 2단계 인증을 활성화하세요.
+                스마트폰의 <span className="text-white">Google Authenticator (Google OTP)</span> 앱으로 아래 QR 코드를 스캔한 뒤, 표시되는 6자리 코드를 입력해 관리자 인증을 활성화하세요.
               </p>
             </div>
 
@@ -291,85 +257,39 @@ export default function AdminPasswordModal({
           <>
             <div className="space-y-1">
               <div className="font-sans text-[11px] text-neutral-400 uppercase tracking-[0.2em]">
-                {setupRequired
-                  ? 'INITIAL ADMIN SETUP'
-                  : totpConfigured
-                  ? '2-FACTOR SECURITY GATE'
-                  : 'SECURITY GATE'}
+                GOOGLE OTP SECURITY GATE
               </div>
               <h2 className="text-xl sm:text-2xl font-light tracking-tight text-white font-sans">
-                {setupRequired ? 'SET ADMIN PASSWORD' : 'ADMIN ACCESS'}
+                ADMIN ACCESS
               </h2>
               <p className="text-neutral-400 text-xs sm:text-sm font-light pt-1 leading-relaxed">
                 {productionConfigMissing
-                  ? '운영 서버 환경 변수에 ADMIN_PASSWORD가 설정되지 않아 관리자 로그인을 사용할 수 없습니다.'
-                  : setupRequired
-                  ? '미리보기 환경의 초기 관리자 비밀번호를 설정합니다. 다음 단계에서 Google OTP 2차 인증 등록이 진행됩니다.'
-                  : totpConfigured
-                  ? '관리자 비밀번호와 Google Authenticator (Google OTP) 6자리 인증 코드를 입력하세요.'
-                  : '비밀번호 확인 후 Google OTP 2차 인증을 등록하면 관리자 페이지와 공유 드라이브에 접근할 수 있습니다.'}
+                  ? '운영 서버 환경 변수에 ADMIN_TOTP_SECRET이 설정되지 않아 관리자 로그인을 사용할 수 없습니다.'
+                  : 'Google Authenticator (Google OTP) 앱에 표시된 6자리 인증 코드를 입력하세요.'}
               </p>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleOtpLoginSubmit} className="space-y-4">
               <div className="space-y-1.5">
                 <label className="block text-[11px] font-sans uppercase tracking-[0.15em] text-neutral-400">
-                  {setupRequired ? 'NEW ADMIN PASSWORD' : 'PASSWORD'}
+                  GOOGLE OTP (6-DIGIT CODE)
                 </label>
                 <input
-                  type="password"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
                   autoFocus
-                  value={password}
+                  maxLength={6}
+                  value={otpCode}
                   onChange={(e) => {
-                    setPassword(e.target.value);
+                    setOtpCode(sanitizeOtpInput(e.target.value));
                     if (error) setError(null);
                   }}
-                  placeholder="••••••••"
+                  placeholder="000000"
                   disabled={isCheckingStatus || isVerifying || productionConfigMissing}
-                  className="w-full bg-black border border-white/20 px-3.5 py-2.5 text-white font-light tracking-tight text-sm focus:outline-hidden focus:border-white transition-colors"
+                  className="w-full bg-black border border-white/20 px-3.5 py-2.5 text-white font-mono tracking-[0.35em] text-center text-base focus:outline-hidden focus:border-white transition-colors"
                 />
               </div>
-
-              {setupRequired && (
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-sans uppercase tracking-[0.15em] text-neutral-400">
-                    CONFIRM PASSWORD
-                  </label>
-                  <input
-                    type="password"
-                    value={confirmPassword}
-                    onChange={(e) => {
-                      setConfirmPassword(e.target.value);
-                      if (error) setError(null);
-                    }}
-                    placeholder="••••••••"
-                    disabled={isCheckingStatus || isVerifying || productionConfigMissing}
-                    className="w-full bg-black border border-white/20 px-3.5 py-2.5 text-white font-light tracking-tight text-sm focus:outline-hidden focus:border-white transition-colors"
-                  />
-                </div>
-              )}
-
-              {totpConfigured && (
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-sans uppercase tracking-[0.15em] text-neutral-400">
-                    GOOGLE OTP (6-DIGIT CODE)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    value={otpCode}
-                    onChange={(e) => {
-                      setOtpCode(sanitizeOtpInput(e.target.value));
-                      if (error) setError(null);
-                    }}
-                    placeholder="000000"
-                    disabled={isCheckingStatus || isVerifying || productionConfigMissing}
-                    className="w-full bg-black border border-white/20 px-3.5 py-2.5 text-white font-mono tracking-[0.35em] text-center text-base focus:outline-hidden focus:border-white transition-colors"
-                  />
-                </div>
-              )}
 
               {error && (
                 <div className="p-3 bg-red-950/30 border border-red-900/60 text-red-400 text-xs font-light tracking-tight">
@@ -387,18 +307,14 @@ export default function AdminPasswordModal({
                 </button>
                 <button
                   type="submit"
-                  disabled={isVerifying || isCheckingStatus || productionConfigMissing}
+                  disabled={isVerifying || isCheckingStatus || productionConfigMissing || otpCode.length !== 6}
                   className="px-5 py-2 bg-white text-black hover:bg-neutral-200 disabled:opacity-50 border border-white font-sans text-xs uppercase tracking-[0.15em] font-medium cursor-pointer transition-colors"
                 >
                   {isCheckingStatus
                     ? 'CHECKING...'
                     : isVerifying
                     ? 'VERIFYING...'
-                    : setupRequired
-                    ? 'NEXT: SETUP OTP →'
-                    : totpConfigured
-                    ? 'VERIFY & ENTER →'
-                    : 'NEXT: VERIFY OTP →'}
+                    : 'VERIFY & ENTER →'}
                 </button>
               </div>
             </form>

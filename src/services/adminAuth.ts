@@ -9,7 +9,6 @@ let inMemoryTokenExpiresAt = 0;
 let inMemoryTotpEnvConfigured = true;
 
 export interface AdminAuthStatus {
-  envConfigured: boolean;
   setupRequired: boolean;
   productionConfigMissing?: boolean;
   totpConfigured: boolean;
@@ -17,15 +16,12 @@ export interface AdminAuthStatus {
   serviceAccountConfigured: boolean;
 }
 
-export type AdminAuthStepResult =
-  | { status: 'authenticated'; totpEnvConfigured: boolean }
-  | {
-      status: 'otp_setup_required';
-      otpSetupToken: string;
-      otpauthUri: string;
-      secret: string;
-      expiresAt: number;
-    };
+export interface PendingOtpEnrollment {
+  otpSetupToken: string;
+  otpauthUri: string;
+  secret: string;
+  expiresAt: number;
+}
 
 /**
  * Resolves the backend API base URL.
@@ -96,75 +92,43 @@ export async function fetchAdminAuthStatus(): Promise<AdminAuthStatus> {
   return (await res.json()) as AdminAuthStatus;
 }
 
-export async function setupInitialAdminPassword(
-  password: string,
-  otpCode?: string
-): Promise<AdminAuthStepResult> {
-  const res = await fetch(buildApiUrl('/api/admin/setup'), {
+export async function startGoogleOtpEnrollment(): Promise<PendingOtpEnrollment> {
+  const res = await fetch(buildApiUrl('/api/admin/otp/enroll'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({ password, ...(otpCode ? { otpCode } : {}) }),
   });
 
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || `Initial admin setup failed (${res.status}).`);
+  if (!res.ok || !data?.otpSetupToken || !data?.otpauthUri || !data?.secret) {
+    throw new Error(data?.error || `Failed to start Google OTP setup (${res.status}).`);
   }
-
-  if (data?.requiresOtpSetup && data?.otpSetupToken && data?.otpauthUri && data?.secret) {
-    return {
-      status: 'otp_setup_required',
-      otpSetupToken: String(data.otpSetupToken),
-      otpauthUri: String(data.otpauthUri),
-      secret: String(data.secret),
-      expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 10 * 60 * 1000,
-    };
-  }
-
-  if (!data?.token) {
-    throw new Error('Authentication server did not return a session token.');
-  }
-
-  inMemoryAdminToken = String(data.token);
-  inMemoryTokenExpiresAt =
-    typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 12 * 60 * 60 * 1000;
-  inMemoryTotpEnvConfigured = Boolean(data.totpEnvConfigured);
 
   return {
-    status: 'authenticated',
-    totpEnvConfigured: inMemoryTotpEnvConfigured,
+    otpSetupToken: String(data.otpSetupToken),
+    otpauthUri: String(data.otpauthUri),
+    secret: String(data.secret),
+    expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 10 * 60 * 1000,
   };
 }
 
-export async function loginAdminWithPassword(
-  password: string,
-  otpCode?: string
-): Promise<AdminAuthStepResult> {
+export async function loginAdminWithOtp(
+  otpCode: string
+): Promise<{ totpEnvConfigured: boolean }> {
   const res = await fetch(buildApiUrl('/api/admin/login'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({ password, ...(otpCode ? { otpCode } : {}) }),
+    body: JSON.stringify({ otpCode }),
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || `Login failed (${res.status}).`);
-  }
-
-  if (data?.requiresOtpSetup && data?.otpSetupToken && data?.otpauthUri && data?.secret) {
-    return {
-      status: 'otp_setup_required',
-      otpSetupToken: String(data.otpSetupToken),
-      otpauthUri: String(data.otpauthUri),
-      secret: String(data.secret),
-      expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 10 * 60 * 1000,
-    };
   }
 
   if (!data?.token) {
@@ -176,10 +140,7 @@ export async function loginAdminWithPassword(
     typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 12 * 60 * 60 * 1000;
   inMemoryTotpEnvConfigured = Boolean(data.totpEnvConfigured);
 
-  return {
-    status: 'authenticated',
-    totpEnvConfigured: inMemoryTotpEnvConfigured,
-  };
+  return { totpEnvConfigured: inMemoryTotpEnvConfigured };
 }
 
 export async function confirmGoogleOtpEnrollment(

@@ -1020,7 +1020,7 @@ export default function AdminConsole({
           <div className="text-[11px] font-sans text-red-400 uppercase tracking-[0.2em]">SECURITY ENFORCEMENT</div>
           <h2 className="text-xl font-light text-white tracking-tight uppercase">ACCESS RESTRICTED</h2>
           <p className="text-xs text-neutral-400 font-light leading-relaxed">
-            The curator console requires a verified administrator password and Google OTP session.
+            The curator console requires a verified Google OTP session.
           </p>
         </div>
       </div>

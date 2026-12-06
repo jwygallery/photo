@@ -26,14 +26,7 @@ const SESSION_SIGNING_KEY =
     ? process.env.SESSION_SECRET.trim()
     : crypto.randomBytes(32).toString('hex');
 
-// One-time first-run claimed password hash (dev/preview ONLY when ADMIN_PASSWORD is unset)
-interface ClaimedPasswordHash {
-  salt: string;
-  hashHex: string;
-}
-let claimedAdminPassword: ClaimedPasswordHash | null = null;
-
-// Google OTP (TOTP) runtime state
+// Google OTP (TOTP) runtime state (preview/dev fallback when ADMIN_TOTP_SECRET is unset)
 let claimedTotpSecret: string | null = null;
 let lastAcceptedTotpStep: number | null = null;
 const pendingTotpEnrollments = new Map<string, { secret: string; expiresAt: number }>();
@@ -115,12 +108,8 @@ function buildAllowedOrigins(): Set<string> {
 const ALLOWED_ORIGINS = buildAllowedOrigins();
 
 // ============================================================================
-// Admin Password, Google OTP (TOTP) & Signed Bearer Session Token Helpers
+// Google OTP (TOTP) & Signed Bearer Session Token Helpers
 // ============================================================================
-
-function isEnvAdminPasswordConfigured(): boolean {
-  return Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
-}
 
 function getEnvTotpSecret(): string | null {
   const raw = process.env.ADMIN_TOTP_SECRET?.trim();
@@ -137,36 +126,7 @@ function isEnvTotpSecretConfigured(): boolean {
 }
 
 function getActiveTotpSecret(): string | null {
-  return getEnvTotpSecret() || claimedTotpSecret;
-}
-
-function verifyPasswordConstantTime(candidate: string, expected: string): boolean {
-  const candidateDigest = crypto.createHash('sha256').update(candidate).digest();
-  const expectedDigest = crypto.createHash('sha256').update(expected).digest();
-  return crypto.timingSafeEqual(candidateDigest, expectedDigest);
-}
-
-function hashPasswordScrypt(password: string): ClaimedPasswordHash {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64);
-  return { salt, hashHex: derived.toString('hex') };
-}
-
-function verifyPasswordScrypt(password: string, record: ClaimedPasswordHash): boolean {
-  const derived = crypto.scryptSync(password, record.salt, 64);
-  const stored = Buffer.from(record.hashHex, 'hex');
-  if (derived.length !== stored.length) return false;
-  return crypto.timingSafeEqual(derived, stored);
-}
-
-function verifyAdminPassword(candidate: string): boolean {
-  if (isEnvAdminPasswordConfigured()) {
-    return verifyPasswordConstantTime(candidate, process.env.ADMIN_PASSWORD!.trim());
-  }
-  if (!IS_PRODUCTION && claimedAdminPassword) {
-    return verifyPasswordScrypt(candidate, claimedAdminPassword);
-  }
-  return false;
+  return getEnvTotpSecret() || (!IS_PRODUCTION ? claimedTotpSecret : null);
 }
 
 function base64UrlEncode(input: Buffer | string): string {
@@ -267,6 +227,11 @@ function createPendingOtpEnrollment(): {
   expiresAt: number;
 } {
   cleanupExpiredMaps();
+  while (pendingTotpEnrollments.size >= 25) {
+    const oldestKey = pendingTotpEnrollments.keys().next().value;
+    if (!oldestKey) break;
+    pendingTotpEnrollments.delete(oldestKey);
+  }
   const secret = generateBase32Secret(20);
   const enrollmentId = crypto.randomBytes(16).toString('hex');
   const expiresAt = Date.now() + OTP_SETUP_TTL_MS;
@@ -624,29 +589,27 @@ async function startServer() {
     res.json({
       ok: true,
       serviceAccountConfigured: Boolean(creds),
-      adminPasswordConfigured:
-        isEnvAdminPasswordConfigured() || (!IS_PRODUCTION && Boolean(claimedAdminPassword)),
       totpConfigured: Boolean(getActiveTotpSecret()),
     });
   });
 
-  // Public admin auth status (tells login modal whether password setup or Google OTP is active)
+  // Public admin auth status (tells login modal whether Google OTP enrollment or verification is active)
   app.get('/api/admin/status', (_req: Request, res: Response) => {
-    const envConfigured = isEnvAdminPasswordConfigured();
-    const setupRequired = !IS_PRODUCTION && !envConfigured && !claimedAdminPassword;
-    const productionConfigMissing = IS_PRODUCTION && !envConfigured;
+    const totpConfigured = Boolean(getActiveTotpSecret());
+    const totpEnvConfigured = isEnvTotpSecretConfigured();
+    const setupRequired = !IS_PRODUCTION && !totpConfigured;
+    const productionConfigMissing = IS_PRODUCTION && !totpEnvConfigured;
     res.json({
-      envConfigured,
       setupRequired,
       productionConfigMissing,
-      totpConfigured: Boolean(getActiveTotpSecret()),
-      totpEnvConfigured: isEnvTotpSecretConfigured(),
+      totpConfigured,
+      totpEnvConfigured,
       serviceAccountConfigured: Boolean(loadServiceAccountCredentials()),
     });
   });
 
-  // One-time first-run password claim route (disabled in production; dev/preview only when ADMIN_PASSWORD is unset)
-  app.post('/api/admin/setup', (req: Request, res: Response) => {
+  // First-run Google OTP QR enrollment route (dev/preview ONLY when ADMIN_TOTP_SECRET is unset)
+  app.post('/api/admin/otp/enroll', (req: Request, res: Response) => {
     const ip = getClientIp(req);
     if (isRateLimited(ip)) {
       res.status(429).json({
@@ -657,64 +620,28 @@ async function startServer() {
 
     if (IS_PRODUCTION) {
       res.status(403).json({
-        error: 'Initial setup from browser is disabled in production. Set ADMIN_PASSWORD in server secrets.',
+        error: 'Initial OTP setup from browser is disabled in production. Set ADMIN_TOTP_SECRET in server secrets.',
       });
       return;
     }
 
-    if (isEnvAdminPasswordConfigured() || claimedAdminPassword) {
+    if (getActiveTotpSecret()) {
       res.status(409).json({
-        error: 'Admin password is already configured. Please sign in normally.',
+        error: 'Google OTP is already configured. Please sign in with your 6-digit code.',
       });
       return;
     }
 
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters long.' });
-      return;
-    }
-
-    const activeTotp = getActiveTotpSecret();
-    if (activeTotp) {
-      const otpCode = typeof req.body?.otpCode === 'string' ? req.body.otpCode.trim() : '';
-      const otpCheck = verifyTotpCode(activeTotp, otpCode, {
-        lastAcceptedStep: lastAcceptedTotpStep,
-      });
-      if (!otpCheck.valid) {
-        recordFailedLogin(ip);
-        res.status(401).json({ error: 'Valid 6-digit Google OTP code is required.' });
-        return;
-      }
-      lastAcceptedTotpStep = otpCheck.matchedStep;
-      claimedAdminPassword = hashPasswordScrypt(password);
-      clearLoginAttempts(ip);
-      const session = issueAdminSessionToken();
-      res.json({
-        token: session.token,
-        expiresAt: session.expiresAt,
-        setupClaimed: true,
-        totpEnvConfigured: isEnvTotpSecretConfigured(),
-      });
-      return;
-    }
-
-    claimedAdminPassword = hashPasswordScrypt(password);
-    clearLoginAttempts(ip);
-
-    // Require Google OTP enrollment before granting full curator session
     const enrollment = createPendingOtpEnrollment();
     res.json({
-      requiresOtpSetup: true,
       otpSetupToken: enrollment.otpSetupToken,
       otpauthUri: enrollment.otpauthUri,
       secret: enrollment.secret,
       expiresAt: enrollment.expiresAt,
-      setupClaimed: true,
     });
   });
 
-  // Server-side admin password + Google OTP (TOTP) login
+  // Server-side Google OTP (TOTP) login
   app.post('/api/admin/login', (req: Request, res: Response) => {
     const ip = getClientIp(req);
     if (isRateLimited(ip)) {
@@ -724,44 +651,18 @@ async function startServer() {
       return;
     }
 
-    if (IS_PRODUCTION && !isEnvAdminPasswordConfigured()) {
+    if (IS_PRODUCTION && !isEnvTotpSecretConfigured()) {
       res.status(503).json({
-        error: 'Server configuration incomplete: ADMIN_PASSWORD is not set in production environment.',
+        error: 'Server configuration incomplete: ADMIN_TOTP_SECRET is not set in production environment.',
       });
-      return;
-    }
-
-    if (!isEnvAdminPasswordConfigured() && !claimedAdminPassword) {
-      res.status(409).json({
-        error: 'Admin password has not been set yet. Complete initial setup first.',
-        setupRequired: true,
-      });
-      return;
-    }
-
-    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
-    if (!password) {
-      res.status(400).json({ error: 'Please enter your password.' });
-      return;
-    }
-
-    if (!verifyAdminPassword(password)) {
-      recordFailedLogin(ip);
-      res.status(401).json({ error: 'Invalid password or Google OTP code.' });
       return;
     }
 
     const activeTotp = getActiveTotpSecret();
     if (!activeTotp) {
-      // Password verified, but Google OTP is not yet enrolled -> issue short-lived enrollment token
-      clearLoginAttempts(ip);
-      const enrollment = createPendingOtpEnrollment();
-      res.json({
-        requiresOtpSetup: true,
-        otpSetupToken: enrollment.otpSetupToken,
-        otpauthUri: enrollment.otpauthUri,
-        secret: enrollment.secret,
-        expiresAt: enrollment.expiresAt,
+      res.status(409).json({
+        error: 'Google OTP has not been enrolled yet. Complete OTP setup first.',
+        setupRequired: true,
       });
       return;
     }
@@ -780,7 +681,7 @@ async function startServer() {
     });
     if (!otpResult.valid) {
       recordFailedLogin(ip);
-      res.status(401).json({ error: 'Invalid password or Google OTP code.' });
+      res.status(401).json({ error: 'Invalid Google OTP code.' });
       return;
     }
 
@@ -804,9 +705,16 @@ async function startServer() {
       return;
     }
 
+    if (IS_PRODUCTION) {
+      res.status(403).json({
+        error: 'Initial OTP setup from browser is disabled in production. Set ADMIN_TOTP_SECRET in server secrets.',
+      });
+      return;
+    }
+
     if (getActiveTotpSecret()) {
       res.status(409).json({
-        error: 'Google OTP is already active. Please log in with your password and 6-digit code.',
+        error: 'Google OTP is already active. Please log in with your 6-digit code.',
       });
       return;
     }
@@ -816,7 +724,7 @@ async function startServer() {
       (typeof req.body?.otpSetupToken === 'string' ? req.body.otpSetupToken.trim() : '');
     const parsed = setupToken ? verifySignedPayloadToken(setupToken) : null;
     if (!parsed || parsed.sub !== 'otp-setup' || typeof parsed.enrollmentId !== 'string') {
-      res.status(401).json({ error: 'OTP setup session expired. Please sign in with your password again.' });
+      res.status(401).json({ error: 'OTP setup session expired. Please restart OTP setup.' });
       return;
     }
 
